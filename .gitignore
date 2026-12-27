@@ -1,0 +1,21 @@
+# Build & packaging outputs
+build/
+dist/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+
+# Exclude full NVIDIA Streamline SDK except MIT headers
+third_party/streamline/*
+!third_party/streamline/include/
+
+# Logs & temporary files
+*.log
+tmp_check.log
+ark_dlss.ini
