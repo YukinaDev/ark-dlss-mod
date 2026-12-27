@@ -86,6 +86,10 @@ bool g_loggedFirstDLSSSuccess = false;
 bool g_loggedFirstDepthCapture = false;
 bool g_loggedFirstVelCapture = false;
 bool g_loggedFirstUpscaleDraw = false;
+uint32_t g_lastLoggedUpscaleRenderW = 0;
+uint32_t g_lastLoggedUpscaleRenderH = 0;
+int g_lastEvalMode = -1;
+int g_lastEvalPreset = -1;
 
 DXGI_FORMAT ToTypedColorFormatLocal(DXGI_FORMAT fmt) {
     switch (fmt) {
@@ -114,6 +118,22 @@ bool IsValidColorFormat(DXGI_FORMAT fmt) {
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsPostTonemapLDRFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
         return true;
     default:
         return false;
@@ -276,6 +296,12 @@ bool ExecuteStage1Pipeline(
     const ModConfig& cfg = Config::Get();
     if (!cfg.enableDLSS && cfg.debugVisualizer == 0) {
         return false;
+    }
+
+    if (g_lastEvalMode != cfg.upscalerMode || g_lastEvalPreset != cfg.dlssPreset) {
+        g_loggedUpscaleFailOnce = false;
+        g_lastEvalMode = cfg.upscalerMode;
+        g_lastEvalPreset = cfg.dlssPreset;
     }
 
     UE4FrameContext frameCtx = UE4Hooks::GetLatestFrameContext();
@@ -813,6 +839,12 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
         return false;
     }
 
+    if (g_lastEvalMode != cfg.upscalerMode || g_lastEvalPreset != cfg.dlssPreset) {
+        g_loggedUpscaleFailOnce = false;
+        g_lastEvalMode = cfg.upscalerMode;
+        g_lastEvalPreset = cfg.dlssPreset;
+    }
+
     // Require DSV == nullptr BEFORE locking UE4Hooks frame mutex
     ID3D11RenderTargetView* outRTV = nullptr;
     ID3D11DepthStencilView* outDSV = nullptr;
@@ -826,10 +858,13 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
         return false;
     }
 
-    // Cheap format check before GetResource / QueryInterface
+    // Cheap format check before GetResource / QueryInterface.
+    // Restrict strictly to post-tonemap LDR formats so earlier HDR Bloom/Lighting/Volumetric
+    // passes (whose half-res 960x540 / quarter-res sizes collide with 1080p Performance/UltraPerf)
+    // are never hijacked.
     D3D11_RENDER_TARGET_VIEW_DESC outRtvDesc{};
     outRTV->GetDesc(&outRtvDesc);
-    if (!IsValidColorFormat(outRtvDesc.Format)) {
+    if (!IsPostTonemapLDRFormat(outRtvDesc.Format)) {
         outRTV->Release();
         return false;
     }
@@ -837,7 +872,7 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
     D3D11_TEXTURE2D_DESC outDesc{};
     ID3D11Texture2D* outTex = ExtractTexture2D(outRTV, outDesc);
     if (!outTex || outDesc.Width != g_lastDisplayW || outDesc.Height != g_lastDisplayH ||
-        !IsValidColorFormat(outDesc.Format)) {
+        !IsPostTonemapLDRFormat(outDesc.Format)) {
         if (outTex) outTex->Release();
         outRTV->Release();
         return false;
@@ -862,7 +897,7 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
         }
     }
 
-    // Scan all 16 PS SRV slots to locate the exact color input texture
+    // Scan all 16 PS SRV slots to locate the exact post-tonemap LDR color input texture
     ID3D11ShaderResourceView* srvs[16]{};
     pContext->PSGetShaderResources(0, 16, srvs);
 
@@ -870,12 +905,16 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
     D3D11_TEXTURE2D_DESC bestInDesc{};
     int bestSlot = -1;
 
+    ID3D11Texture2D* pooledInTex = nullptr;
+    D3D11_TEXTURE2D_DESC pooledInDesc{};
+    int pooledSlot = -1;
+
     for (int i = 0; i < 16; ++i) {
         if (!srvs[i]) continue;
 
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         srvs[i]->GetDesc(&srvDesc);
-        if (!IsValidColorFormat(srvDesc.Format)) {
+        if (!IsPostTonemapLDRFormat(srvDesc.Format)) {
             continue;
         }
 
@@ -883,23 +922,32 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
         ID3D11Texture2D* tex = ExtractTexture2D(srvs[i], d);
         if (!tex) continue;
 
-        if (tex == outTex || d.Width < 320 || d.Height < 180 || !IsValidColorFormat(d.Format)) {
+        if (tex == outTex || d.Width < 320 || d.Height < 180 || !IsPostTonemapLDRFormat(d.Format)) {
             tex->Release();
             continue;
         }
 
-        bool match = false;
+        bool exactMatch = false;
         if (isUpscaling) {
-            // UE 4.5 pads internal render targets up to +32px (e.g. 1707x961 -> 1712x968)
-            match = (d.Width >= frameCtx.renderWidth && d.Width <= frameCtx.renderWidth + 32 &&
-                     d.Height >= frameCtx.renderHeight && d.Height <= frameCtx.renderHeight + 32 &&
-                     d.Width < frameCtx.displayWidth);
+            // Priority 1: UE 4.5 pads internal render targets up to +32px (e.g. 1707x961 -> 1712x968)
+            exactMatch = (d.Width >= frameCtx.renderWidth && d.Width <= frameCtx.renderWidth + 32 &&
+                          d.Height >= frameCtx.renderHeight && d.Height <= frameCtx.renderHeight + 32 &&
+                          d.Width < frameCtx.displayWidth);
+            // Priority 2 fallback: UE 4.5 FRenderTargetPool may reuse a larger pooled Tonemap texture
+            // when ScreenPercentage shrinks on the Upscale fullscreen quad (slot 0, primCount == 6).
+            if (!exactMatch && !pooledInTex && primCount == 6 && i == 0 &&
+                d.Width >= frameCtx.renderWidth && d.Height >= frameCtx.renderHeight) {
+                pooledInTex = tex;
+                pooledInDesc = d;
+                pooledSlot = i;
+                continue;
+            }
         } else {
-            match = (d.Width == frameCtx.displayWidth && d.Height == frameCtx.displayHeight &&
-                     (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM));
+            exactMatch = (d.Width == frameCtx.displayWidth && d.Height == frameCtx.displayHeight &&
+                          (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM));
         }
 
-        if (match) {
+        if (exactMatch) {
             bestInTex = tex;
             bestInDesc = d;
             bestSlot = i;
@@ -912,15 +960,30 @@ bool TryHandleUpscaleDraw(ID3D11DeviceContext* pContext, const char* callName, U
         if (srvs[i]) srvs[i]->Release();
     }
 
+    if (!bestInTex && pooledInTex) {
+        bestInTex = pooledInTex;
+        bestInDesc = pooledInDesc;
+        bestSlot = pooledSlot;
+        pooledInTex = nullptr;
+    } else if (pooledInTex) {
+        pooledInTex->Release();
+        pooledInTex = nullptr;
+    }
+
     bool replaced = false;
     if (bestInTex) {
-        if (!g_loggedFirstUpscaleDraw) {
+        if (!g_loggedFirstUpscaleDraw ||
+            g_lastLoggedUpscaleRenderW != frameCtx.renderWidth ||
+            g_lastLoggedUpscaleRenderH != frameCtx.renderHeight) {
             g_loggedFirstUpscaleDraw = true;
+            g_lastLoggedUpscaleRenderW = frameCtx.renderWidth;
+            g_lastLoggedUpscaleRenderH = frameCtx.renderHeight;
             Log::Info(
-                "DX11Hooks: RHI-Thread Upscale matched via %s(count=%u)! slot=%d in=%ux%u(fmt=%u) out=%ux%u(fmt=%u)",
+                "DX11Hooks: RHI-Thread Upscale matched via %s(count=%u)! slot=%d in=%ux%u(fmt=%u) out=%ux%u(fmt=%u) render=%ux%u",
                 callName, primCount, bestSlot,
                 bestInDesc.Width, bestInDesc.Height, static_cast<unsigned>(bestInDesc.Format),
-                outDesc.Width, outDesc.Height, static_cast<unsigned>(outDesc.Format)
+                outDesc.Width, outDesc.Height, static_cast<unsigned>(outDesc.Format),
+                frameCtx.renderWidth, frameCtx.renderHeight
             );
         }
 

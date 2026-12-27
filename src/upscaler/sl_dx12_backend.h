@@ -64,6 +64,7 @@ public:
 
     void OnPostPresent();
     void OnBeforeResize();
+    void OnRenderResolutionChanging();
 
     float GetOptimalScreenPercentage(UpscalerMode mode, uint32_t displayW, uint32_t displayH);
     void UpdateReflex(int reflexMode, int fpsCap);
@@ -121,6 +122,15 @@ private:
     uint32_t m_lastFGRenderH = 0;
     DXGI_FORMAT m_lastFGFmt = DXGI_FORMAT_UNKNOWN;
     bool m_fgOptsInitialized = false;
+
+    uint32_t m_forceResetFrames = 0;
+    uint32_t m_fgCooldownFrames = 0;
+    HANDLE m_fgFenceEvent = nullptr;
+    bool m_forceDefaultPresetFallback = false;
+    int m_fallbackMode = -1;
+    int m_fallbackRequestedPreset = -1;
+    int m_lastEvalFailMode = -1;
+    int m_lastEvalFailPreset = -1;
 
     uint32_t m_frameCounter = 0;
     bool m_simStartSent = false;

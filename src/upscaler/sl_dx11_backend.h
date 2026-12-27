@@ -98,6 +98,11 @@ private:
     uint32_t m_lastSLOutW = 0;
     uint32_t m_lastSLOutH = 0;
     uint32_t m_frameCounter = 0;
+    bool m_forceDefaultPresetFallback = false;
+    int m_fallbackMode = -1;
+    int m_fallbackRequestedPreset = -1;
+    int m_lastEvalFailMode = -1;
+    int m_lastEvalFailPreset = -1;
     std::string m_status = "Not initialized";
 };
 

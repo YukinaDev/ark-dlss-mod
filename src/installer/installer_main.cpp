@@ -24,11 +24,11 @@
 
 namespace {
 
-constexpr const wchar_t* kBundledVersion = L"v1.0.0";
+constexpr const wchar_t* kBundledVersion = L"v1.0.1";
 constexpr const wchar_t* kGithubOwner    = L"YukinaDev";
 constexpr const wchar_t* kGithubRepo     = L"ark-dlss-mod";
 constexpr const wchar_t* kPayloadAsset   = L"ArkDLSS_Payload.lzms";
-constexpr const wchar_t* kUserAgent      = L"ArkDLSSInstaller/1.0.0";
+constexpr const wchar_t* kUserAgent      = L"ArkDLSSInstaller/1.0.1";
 
 constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_DONE     = WM_APP + 2;

@@ -16,7 +16,7 @@ struct ModConfig {
     int upscalerMode = 1;
 
     // 0 = Default, 1 = PresetM (DLSS 4.5), 2 = PresetL (DLSS 4.5), 3 = PresetK (DLSS 4)
-    int dlssPreset = 1;
+    int dlssPreset = 0;
 
     // 0 = Off, 1 = On (Low Latency), 2 = On + Boost
     int reflexMode = 1;

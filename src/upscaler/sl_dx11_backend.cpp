@@ -2,6 +2,7 @@
 #include "core/logger.h"
 
 #include <algorithm>
+#include <cmath>
 #include <d3dcompiler.h>
 #include <filesystem>
 #include <cstring>
@@ -60,21 +61,21 @@ sl::DLSSMode ToSLMode(UpscalerMode mode) {
 }
 
 sl::DLSSMode ResolveEffectiveSLMode(
-    UpscalerMode requested,
+    UpscalerMode /*requested*/,
     uint32_t renderW, uint32_t renderH,
     uint32_t displayW, uint32_t displayH
 ) {
     if (renderW == displayW && renderH == displayH) {
         return sl::DLSSMode::eDLAA;
     }
-    if (requested == UpscalerMode::DLAA) {
-        const float ratio = static_cast<float>(renderW) / static_cast<float>(displayW);
-        if (ratio >= 0.62f) return sl::DLSSMode::eMaxQuality;
-        if (ratio >= 0.54f) return sl::DLSSMode::eBalanced;
-        if (ratio >= 0.45f) return sl::DLSSMode::eMaxPerformance;
-        return sl::DLSSMode::eUltraPerformance;
-    }
-    return ToSLMode(requested);
+    const float ratio = (displayW > 0)
+        ? (static_cast<float>(renderW) / static_cast<float>(displayW))
+        : 1.0f;
+    if (ratio >= 0.95f) return sl::DLSSMode::eDLAA;
+    if (ratio >= 0.62f) return sl::DLSSMode::eMaxQuality;
+    if (ratio >= 0.54f) return sl::DLSSMode::eBalanced;
+    if (ratio >= 0.42f) return sl::DLSSMode::eMaxPerformance;
+    return sl::DLSSMode::eUltraPerformance;
 }
 
 sl::DLSSPreset ToSLPreset(DLSSPreset preset) {
@@ -662,6 +663,11 @@ void SLDX11Backend::Shutdown() {
     m_lastSLPreset = -1;
     m_lastSLOutW = 0;
     m_lastSLOutH = 0;
+    m_forceDefaultPresetFallback = false;
+    m_fallbackMode = -1;
+    m_fallbackRequestedPreset = -1;
+    m_lastEvalFailMode = -1;
+    m_lastEvalFailPreset = -1;
     g_activeFrameToken = nullptr;
     g_slReflexSleep = nullptr;
 }
@@ -706,7 +712,19 @@ float SLDX11Backend::GetOptimalScreenPercentage(UpscalerMode mode, uint32_t disp
         const float spH = (settings.optimalRenderHeight > 0)
             ? (static_cast<float>(settings.optimalRenderHeight) / static_cast<float>(displayHeight))
             : spW;
-        result = (std::min)(spW, spH) * 100.0f;
+        float sp = (std::max)(spW, spH) * 100.0f;
+        if (settings.renderHeightMax > 0 &&
+            static_cast<uint32_t>(std::lround(static_cast<double>(displayHeight) * sp / 100.0)) > settings.renderHeightMax) {
+            sp = 0.5f * (spW + spH) * 100.0f;
+        }
+        result = std::clamp(sp, 33.34f, 100.0f);
+        Log::Info(
+            "SLDX11Backend: OptimalSettings mode=%d display=%ux%u -> opt=%ux%u min=%ux%u max=%ux%u SP=%.2f%%",
+            modeInt, displayWidth, displayHeight,
+            settings.optimalRenderWidth, settings.optimalRenderHeight,
+            settings.renderWidthMin, settings.renderHeightMin,
+            settings.renderWidthMax, settings.renderHeightMax,
+            result);
     }
 
     m_cachedSPMode = modeInt;
@@ -874,11 +892,14 @@ bool SLDX11Backend::EvaluateSR(const FrameInputs& inputs, UpscalerMode mode, DLS
     const sl::DLSSMode effectiveMode = ResolveEffectiveSLMode(mode, renderW, renderH, displayW, displayH);
     const int effModeInt = static_cast<int>(effectiveMode);
     const int presetInt = static_cast<int>(preset);
+    const bool useDefaultFallback =
+        m_forceDefaultPresetFallback &&
+        m_fallbackMode == effModeInt &&
+        m_fallbackRequestedPreset == presetInt;
+    const sl::DLSSPreset effectivePreset = useDefaultFallback ? sl::DLSSPreset::eDefault : ToSLPreset(preset);
+    const int effPresetInt = static_cast<int>(effectivePreset);
 
-    // Only call slDLSSSetOptions when mode, preset, or output dimensions actually change
-    if (m_lastSLMode != effModeInt || m_lastSLPreset != presetInt ||
-        m_lastSLOutW != displayW || m_lastSLOutH != displayH) {
-        const sl::DLSSPreset slPreset = ToSLPreset(preset);
+    auto applyDLSSOptions = [&](sl::DLSSPreset slPreset) -> sl::Result {
         sl::DLSSOptions dlssOpts{};
         dlssOpts.mode = effectiveMode;
         dlssOpts.outputWidth = displayW;
@@ -892,14 +913,19 @@ bool SLDX11Backend::EvaluateSR(const FrameInputs& inputs, UpscalerMode mode, DLS
         dlssOpts.performancePreset = slPreset;
         dlssOpts.ultraPerformancePreset = slPreset;
         dlssOpts.ultraQualityPreset = slPreset;
+        return g_slDLSSSetOptions(kMainViewport, dlssOpts);
+    };
 
-        res = g_slDLSSSetOptions(kMainViewport, dlssOpts);
+    // Only call slDLSSSetOptions when mode, preset, or output dimensions actually change
+    if (m_lastSLMode != effModeInt || m_lastSLPreset != effPresetInt ||
+        m_lastSLOutW != displayW || m_lastSLOutH != displayH) {
+        res = applyDLSSOptions(effectivePreset);
         if (res != sl::Result::eOk) {
             m_status = "slDLSSSetOptions failed (" + std::to_string(static_cast<int>(res)) + ")";
             return false;
         }
         m_lastSLMode = effModeInt;
-        m_lastSLPreset = presetInt;
+        m_lastSLPreset = effPresetInt;
         m_lastSLOutW = displayW;
         m_lastSLOutH = displayH;
     }
@@ -933,8 +959,32 @@ bool SLDX11Backend::EvaluateSR(const FrameInputs& inputs, UpscalerMode mode, DLS
     const sl::BaseStructure* evalInputs[] = { &kMainViewport };
     res = g_slEvaluateFeature(sl::kFeatureDLSS, *token, evalInputs, _countof(evalInputs), m_context);
     if (res != sl::Result::eOk) {
-        m_status = "slEvaluateFeature(DLSS) failed (" + std::to_string(static_cast<int>(res)) + ")";
-        return false;
+        if (m_lastEvalFailMode != effModeInt || m_lastEvalFailPreset != effPresetInt) {
+            m_lastEvalFailMode = effModeInt;
+            m_lastEvalFailPreset = effPresetInt;
+            Log::Error(
+                "SLDX11Backend: slEvaluateFeature(DLSS) failed code=%d render=%ux%u display=%ux%u mode=%d preset=%d",
+                static_cast<int>(res), renderW, renderH, displayW, displayH, effModeInt, effPresetInt);
+        }
+
+        if (preset != DLSSPreset::Default && !useDefaultFallback) {
+            m_forceDefaultPresetFallback = true;
+            m_fallbackMode = effModeInt;
+            m_fallbackRequestedPreset = presetInt;
+            m_lastSLPreset = -1;
+            if (applyDLSSOptions(sl::DLSSPreset::eDefault) == sl::Result::eOk) {
+                m_lastSLPreset = static_cast<int>(sl::DLSSPreset::eDefault);
+                res = g_slEvaluateFeature(sl::kFeatureDLSS, *token, evalInputs, _countof(evalInputs), m_context);
+                if (res == sl::Result::eOk) {
+                    Log::Info("SLDX11Backend: Auto-fallback to Default DLSS preset succeeded (mode=%d).", effModeInt);
+                }
+            }
+        }
+
+        if (res != sl::Result::eOk) {
+            m_status = "slEvaluateFeature(DLSS) failed (" + std::to_string(static_cast<int>(res)) + ")";
+            return false;
+        }
     }
 
     // Copy/blit upscaled output back into UE4's render target

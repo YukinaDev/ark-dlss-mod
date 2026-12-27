@@ -2,6 +2,7 @@
 #include "core/logger.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -62,21 +63,21 @@ sl::DLSSMode ToSLMode12(UpscalerMode mode) {
 }
 
 sl::DLSSMode ResolveEffectiveSLMode12(
-    UpscalerMode requested,
+    UpscalerMode /*requested*/,
     uint32_t renderW, uint32_t renderH,
     uint32_t displayW, uint32_t displayH
 ) {
     if (renderW == displayW && renderH == displayH) {
         return sl::DLSSMode::eDLAA;
     }
-    if (requested == UpscalerMode::DLAA) {
-        const float ratio = static_cast<float>(renderW) / static_cast<float>(displayW);
-        if (ratio >= 0.62f) return sl::DLSSMode::eMaxQuality;
-        if (ratio >= 0.54f) return sl::DLSSMode::eBalanced;
-        if (ratio >= 0.45f) return sl::DLSSMode::eMaxPerformance;
-        return sl::DLSSMode::eUltraPerformance;
-    }
-    return ToSLMode12(requested);
+    const float ratio = (displayW > 0)
+        ? (static_cast<float>(renderW) / static_cast<float>(displayW))
+        : 1.0f;
+    if (ratio >= 0.95f) return sl::DLSSMode::eDLAA;
+    if (ratio >= 0.62f) return sl::DLSSMode::eMaxQuality;
+    if (ratio >= 0.54f) return sl::DLSSMode::eBalanced;
+    if (ratio >= 0.42f) return sl::DLSSMode::eMaxPerformance;
+    return sl::DLSSMode::eUltraPerformance;
 }
 
 sl::DLSSPreset ToSLPreset12(DLSSPreset preset) {
@@ -435,7 +436,8 @@ bool SLDX12Backend::EvaluateSRDX12(
     consts.depthInverted = sl::Boolean::eTrue;
     consts.cameraMotionIncluded = sl::Boolean::eTrue;
     consts.motionVectors3D = sl::Boolean::eFalse;
-    consts.reset = inputs.cameraReset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    const bool doReset = inputs.cameraReset || (m_forceResetFrames > 0);
+    consts.reset = doReset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     consts.orthographicProjection = sl::Boolean::eFalse;
     consts.motionVectorsDilated = sl::Boolean::eFalse;
     consts.motionVectorsJittered = sl::Boolean::eFalse;
@@ -449,10 +451,14 @@ bool SLDX12Backend::EvaluateSRDX12(
     const sl::DLSSMode effectiveMode = ResolveEffectiveSLMode12(mode, renderW, renderH, displayW, displayH);
     const int effModeInt = static_cast<int>(effectiveMode);
     const int presetInt = static_cast<int>(preset);
+    const bool useDefaultFallback =
+        m_forceDefaultPresetFallback &&
+        m_fallbackMode == effModeInt &&
+        m_fallbackRequestedPreset == presetInt;
+    const sl::DLSSPreset effectivePreset = useDefaultFallback ? sl::DLSSPreset::eDefault : ToSLPreset12(preset);
+    const int effPresetInt = static_cast<int>(effectivePreset);
 
-    if (m_lastSLMode != effModeInt || m_lastSLPreset != presetInt ||
-        m_lastSLOutW != displayW || m_lastSLOutH != displayH) {
-        const sl::DLSSPreset slPreset = ToSLPreset12(preset);
+    auto applyDLSSOptions = [&](sl::DLSSPreset slPreset) -> sl::Result {
         sl::DLSSOptions dlssOpts{};
         dlssOpts.mode = effectiveMode;
         dlssOpts.outputWidth = displayW;
@@ -466,14 +472,18 @@ bool SLDX12Backend::EvaluateSRDX12(
         dlssOpts.performancePreset = slPreset;
         dlssOpts.ultraPerformancePreset = slPreset;
         dlssOpts.ultraQualityPreset = slPreset;
+        return g12_slDLSSSetOptions(kMainViewport12, dlssOpts);
+    };
 
-        res = g12_slDLSSSetOptions(kMainViewport12, dlssOpts);
+    if (m_lastSLMode != effModeInt || m_lastSLPreset != effPresetInt ||
+        m_lastSLOutW != displayW || m_lastSLOutH != displayH) {
+        res = applyDLSSOptions(effectivePreset);
         if (res != sl::Result::eOk) {
             SetStatus("DX12 slDLSSSetOptions failed (" + std::to_string(static_cast<int>(res)) + ")");
             return false;
         }
         m_lastSLMode = effModeInt;
-        m_lastSLPreset = presetInt;
+        m_lastSLPreset = effPresetInt;
         m_lastSLOutW = displayW;
         m_lastSLOutH = displayH;
     }
@@ -510,10 +520,38 @@ bool SLDX12Backend::EvaluateSRDX12(
     const sl::BaseStructure* evalInputs[] = { &kMainViewport12 };
     res = g12_slEvaluateFeature(sl::kFeatureDLSS, *g12_activeFrameToken, evalInputs, _countof(evalInputs), cmdList);
     if (res != sl::Result::eOk) {
-        SetStatus("DX12 slEvaluateFeature(DLSS) failed (" + std::to_string(static_cast<int>(res)) + ")");
-        return false;
+        if (m_lastEvalFailMode != effModeInt || m_lastEvalFailPreset != effPresetInt) {
+            m_lastEvalFailMode = effModeInt;
+            m_lastEvalFailPreset = effPresetInt;
+            Log::Error(
+                "SLDX12Backend: slEvaluateFeature(DLSS) failed code=%d render=%ux%u display=%ux%u mode=%d preset=%d",
+                static_cast<int>(res), renderW, renderH, displayW, displayH, effModeInt, effPresetInt);
+        }
+
+        // Auto-fallback once to Default (Auto) preset if a forced preset fails on this GPU/driver/mode
+        if (preset != DLSSPreset::Default && !useDefaultFallback) {
+            m_forceDefaultPresetFallback = true;
+            m_fallbackMode = effModeInt;
+            m_fallbackRequestedPreset = presetInt;
+            m_lastSLPreset = -1;
+            if (applyDLSSOptions(sl::DLSSPreset::eDefault) == sl::Result::eOk) {
+                m_lastSLPreset = static_cast<int>(sl::DLSSPreset::eDefault);
+                res = g12_slEvaluateFeature(sl::kFeatureDLSS, *g12_activeFrameToken, evalInputs, _countof(evalInputs), cmdList);
+                if (res == sl::Result::eOk) {
+                    Log::Info("SLDX12Backend: Auto-fallback to Default DLSS preset succeeded (mode=%d).", effModeInt);
+                }
+            }
+        }
+
+        if (res != sl::Result::eOk) {
+            SetStatus("DX12 slEvaluateFeature(DLSS) failed (" + std::to_string(static_cast<int>(res)) + ")");
+            return false;
+        }
     }
 
+    if (m_forceResetFrames > 0) {
+        --m_forceResetFrames;
+    }
     SetStatus("Active - DX12 DLSS 4.5 evaluating");
     return true;
 }
@@ -539,7 +577,11 @@ void SLDX12Backend::PreparePresentFG(
     }
 
     const bool dlssgReady = m_dlssgSupported.load(std::memory_order_acquire) && g12_slDLSSGSetOptions;
-    const bool active = dlssgReady && wantFG && hasGameFrame &&
+    const bool inCooldown = (m_fgCooldownFrames > 0);
+    if (inCooldown) {
+        --m_fgCooldownFrames;
+    }
+    const bool active = !inCooldown && dlssgReady && wantFG && hasGameFrame &&
                         hudlessTex && depthTex && mvecTex &&
                         displayW >= 320 && displayH >= 180 && renderW >= 160 && renderH >= 90;
 
@@ -714,6 +756,51 @@ void SLDX12Backend::OnPostPresent() {
     BeginNewFrame();
 }
 
+void SLDX12Backend::OnRenderResolutionChanging() {
+    if (!m_initialized.load(std::memory_order_acquire)) return;
+
+    if (m_dlssgSupported.load(std::memory_order_acquire)) {
+        if (g12_slDLSSGGetState) {
+            sl::DLSSGState st{};
+            if (g12_slDLSSGGetState(kMainViewport12, st, nullptr) == sl::Result::eOk &&
+                st.inputsProcessingCompletionFence != nullptr &&
+                st.lastPresentInputsProcessingCompletionFenceValue > 0) {
+                auto* fgFence = static_cast<ID3D12Fence*>(st.inputsProcessingCompletionFence);
+                if (fgFence->GetCompletedValue() < st.lastPresentInputsProcessingCompletionFenceValue) {
+                    if (!m_fgFenceEvent) {
+                        m_fgFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    }
+                    if (m_fgFenceEvent &&
+                        SUCCEEDED(fgFence->SetEventOnCompletion(
+                            st.lastPresentInputsProcessingCompletionFenceValue, m_fgFenceEvent))) {
+                        WaitForSingleObject(m_fgFenceEvent, 1000);
+                    }
+                }
+            }
+        }
+        if (g12_slDLSSGSetOptions && (m_fgActive.load(std::memory_order_acquire) || m_fgOptsInitialized)) {
+            sl::DLSSGOptions offOpts{};
+            offOpts.mode = sl::DLSSGMode::eOff;
+            offOpts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+            g12_slDLSSGSetOptions(kMainViewport12, offOpts);
+        }
+        m_fgActive.store(false, std::memory_order_release);
+        m_fgOptsInitialized = false;
+        m_fgCooldownFrames = 2;
+    }
+
+    if (m_slInited && g12_slFreeResources) {
+        g12_slFreeResources(sl::kFeatureDLSS, kMainViewport12);
+    }
+
+    m_lastSLMode = -1;
+    m_lastSLPreset = -1;
+    m_lastEvalFailMode = -1;
+    m_lastEvalFailPreset = -1;
+    m_forceResetFrames = 2;
+    Log::Info("SLDX12Backend: Reset DLSS/DLSS-G state for render resolution change.");
+}
+
 void SLDX12Backend::OnBeforeResize() {
     if (!m_initialized.load(std::memory_order_acquire)) return;
 
@@ -725,6 +812,13 @@ void SLDX12Backend::OnBeforeResize() {
     m_fgActive.store(false, std::memory_order_release);
     m_fgOptsInitialized = false;
     m_estimatedFGVramMB = 0;
+    m_forceResetFrames = 0;
+    m_fgCooldownFrames = 0;
+    m_forceDefaultPresetFallback = false;
+    m_fallbackMode = -1;
+    m_fallbackRequestedPreset = -1;
+    m_lastEvalFailMode = -1;
+    m_lastEvalFailPreset = -1;
 
     if (m_slInited && g12_slFreeResources) {
         g12_slFreeResources(sl::kFeatureDLSS, kMainViewport12);
@@ -787,7 +881,19 @@ float SLDX12Backend::GetOptimalScreenPercentage(UpscalerMode mode, uint32_t disp
         const float spH = (settings.optimalRenderHeight > 0)
             ? (static_cast<float>(settings.optimalRenderHeight) / static_cast<float>(displayH))
             : spW;
-        result = (std::min)(spW, spH) * 100.0f;
+        float sp = (std::max)(spW, spH) * 100.0f;
+        if (settings.renderHeightMax > 0 &&
+            static_cast<uint32_t>(std::lround(static_cast<double>(displayH) * sp / 100.0)) > settings.renderHeightMax) {
+            sp = 0.5f * (spW + spH) * 100.0f;
+        }
+        result = std::clamp(sp, 33.34f, 100.0f);
+        Log::Info(
+            "SLDX12Backend: OptimalSettings mode=%d display=%ux%u -> opt=%ux%u min=%ux%u max=%ux%u SP=%.2f%%",
+            modeInt, displayW, displayH,
+            settings.optimalRenderWidth, settings.optimalRenderHeight,
+            settings.renderWidthMin, settings.renderHeightMin,
+            settings.renderWidthMax, settings.renderHeightMax,
+            result);
     }
 
     m_cachedSPMode = modeInt;
@@ -841,6 +947,10 @@ void SLDX12Backend::Shutdown() {
         FreeLibrary(m_slModule);
         m_slModule = nullptr;
     }
+    if (m_fgFenceEvent) {
+        CloseHandle(m_fgFenceEvent);
+        m_fgFenceEvent = nullptr;
+    }
 
     g12_activeFrameToken = nullptr;
     g12_slInit = nullptr;
@@ -875,6 +985,13 @@ void SLDX12Backend::Shutdown() {
     m_presentedAccum = 0;
     m_lastFpsTick = 0;
     m_estimatedFGVramMB = 0;
+    m_forceResetFrames = 0;
+    m_fgCooldownFrames = 0;
+    m_forceDefaultPresetFallback = false;
+    m_fallbackMode = -1;
+    m_fallbackRequestedPreset = -1;
+    m_lastEvalFailMode = -1;
+    m_lastEvalFailPreset = -1;
 }
 
 } // namespace ArkDLSS

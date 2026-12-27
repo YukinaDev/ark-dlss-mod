@@ -369,37 +369,83 @@ void FakeSwapChain::DestroySRSharedSurfaces() {
 }
 
 bool FakeSwapChain::EnsureSRSharedSurfaces(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH) {
-    const bool okMatch =
-        m_sharedColorIn.GetDX11Texture() && m_sharedColorIn.GetWidth() == renderW && m_sharedColorIn.GetHeight() == renderH &&
-        m_sharedColorOut.GetDX11Texture() && m_sharedColorOut.GetWidth() == displayW && m_sharedColorOut.GetHeight() == displayH &&
-        m_sharedDepth.GetDX11Texture() && m_sharedDepth.GetWidth() == renderW && m_sharedDepth.GetHeight() == renderH &&
-        m_sharedMVec.GetDX11Texture() && m_sharedMVec.GetWidth() == renderW && m_sharedMVec.GetHeight() == renderH &&
-        m_sharedColorInRTV && m_sharedColorOutSRV;
-    if (okMatch) return true;
-    if (m_srAllocFailedOnce) return false;
+    const bool outOk =
+        m_sharedColorOut.GetDX11Texture() &&
+        m_sharedColorOut.GetWidth() == displayW &&
+        m_sharedColorOut.GetHeight() == displayH &&
+        m_sharedColorOutSRV != nullptr;
 
-    m_dx11Context4->Flush();
-    m_companion.WaitForGpuIdle();
-    DestroySRSharedSurfaces();
+    const bool inOk =
+        m_sharedColorIn.GetDX11Texture() &&
+        m_sharedColorIn.GetWidth() == renderW &&
+        m_sharedColorIn.GetHeight() == renderH &&
+        m_sharedDepth.GetDX11Texture() &&
+        m_sharedDepth.GetWidth() == renderW &&
+        m_sharedDepth.GetHeight() == renderH &&
+        m_sharedMVec.GetDX11Texture() &&
+        m_sharedMVec.GetWidth() == renderW &&
+        m_sharedMVec.GetHeight() == renderH &&
+        m_sharedColorInRTV != nullptr;
+
+    if (outOk && inOk) return true;
+    if (m_srAllocFailedOnce) return false;
 
     ID3D12Device* d12 = m_companion.GetDevice();
     if (!d12) return false;
+
+    // Synchronize and notify Streamline BEFORE destroying any shared resources that DLSS/DLSS-G
+    // may still be referencing on the companion DX12 queue.
+    m_dx11Context4->Flush();
+    m_companion.GetSLBackend().OnRenderResolutionChanging();
+    m_companion.WaitForGpuIdle();
 
     // Windows WDDM DX12->DX11 OpenSharedResource1 requires D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
     constexpr D3D12_RESOURCE_FLAGS kRTSharedFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 
+    if (!outOk) {
+        DestroySRSharedSurfaces();
+
+        const bool okOut = m_sharedColorOut.CreateTexture(
+            m_dx11Device5, d12, displayW, displayH, DXGI_FORMAT_R8G8B8A8_UNORM,
+            kRTSharedFlags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (!okOut) {
+            Log::Error("FakeSwapChain: Failed to allocate shared ColorOut (%ux%u).", displayW, displayH);
+            DestroySRSharedSurfaces();
+            m_srAllocFailedOnce = true;
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = 1;
+        if (FAILED(m_dx11Device->CreateShaderResourceView(m_sharedColorOut.GetDX11Texture(), &srvDesc, &m_sharedColorOutSRV))) {
+            DestroySRSharedSurfaces();
+            m_srAllocFailedOnce = true;
+            return false;
+        }
+    } else {
+        // Only internal render resolution changed (e.g., Quality -> Balanced/Performance/UltraPerf):
+        // keep m_sharedColorOut alive so the display/HUDless buffer is never torn down mid-session.
+        if (m_sharedColorInRTV) { m_sharedColorInRTV->Release(); m_sharedColorInRTV = nullptr; }
+        m_sharedColorIn.DestroyAll();
+        m_sharedDepth.DestroyAll();
+        m_sharedMVec.DestroyAll();
+        m_srEvaluatedThisFrame = false;
+        m_lastRenderW = 0;
+        m_lastRenderH = 0;
+    }
+
     const bool okIn = m_sharedColorIn.CreateTexture(
         m_dx11Device5, d12, renderW, renderH, DXGI_FORMAT_R8G8B8A8_UNORM, kRTSharedFlags);
-    const bool okOut = m_sharedColorOut.CreateTexture(
-        m_dx11Device5, d12, displayW, displayH, DXGI_FORMAT_R8G8B8A8_UNORM,
-        kRTSharedFlags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     const bool okDepth = m_sharedDepth.CreateTexture(
         m_dx11Device5, d12, renderW, renderH, DXGI_FORMAT_R32_FLOAT, kRTSharedFlags);
     const bool okMV = m_sharedMVec.CreateTexture(
         m_dx11Device5, d12, renderW, renderH, DXGI_FORMAT_R16G16_FLOAT, kRTSharedFlags);
 
-    if (!okIn || !okOut || !okDepth || !okMV) {
+    if (!okIn || !okDepth || !okMV) {
         Log::Error("FakeSwapChain: Failed to allocate Stage 3 shared SR/FG surfaces (in=%ux%u out=%ux%u).",
             renderW, renderH, displayW, displayH);
         DestroySRSharedSurfaces();
@@ -413,21 +459,12 @@ bool FakeSwapChain::EnsureSRSharedSurfaces(uint32_t renderW, uint32_t renderH, u
     rtvDesc.Texture2D.MipSlice = 0;
     if (FAILED(m_dx11Device->CreateRenderTargetView(m_sharedColorIn.GetDX11Texture(), &rtvDesc, &m_sharedColorInRTV))) {
         DestroySRSharedSurfaces();
+        m_srAllocFailedOnce = true;
         return false;
     }
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Texture2D.MostDetailedMip = 0;
-    srvDesc.Texture2D.MipLevels = 1;
-    if (FAILED(m_dx11Device->CreateShaderResourceView(m_sharedColorOut.GetDX11Texture(), &srvDesc, &m_sharedColorOutSRV))) {
-        DestroySRSharedSurfaces();
-        return false;
-    }
-
-    Log::Info("FakeSwapChain: Allocated zero-copy SR/FG shared textures (render=%ux%u display=%ux%u).",
-        renderW, renderH, displayW, displayH);
+    Log::Info("FakeSwapChain: Allocated zero-copy SR/FG shared textures (render=%ux%u display=%ux%u, keptColorOut=%d).",
+        renderW, renderH, displayW, displayH, outOk ? 1 : 0);
     return true;
 }
 
